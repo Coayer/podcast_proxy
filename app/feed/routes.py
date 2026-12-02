@@ -30,6 +30,16 @@ def create_proxied_stream_url(original_url: str) -> str:
     )
 
 
+def is_feed_xml(content: bytes) -> bool:
+    """True if content is well-formed XML whose root element is RSS, Atom or RDF"""
+    try:
+        parser = etree.XMLParser(resolve_entities=False, no_network=True)
+        root = etree.fromstring(content, parser=parser)
+    except etree.XMLSyntaxError:
+        return False
+    return etree.QName(root).localname in {"rss", "feed", "RDF"}
+
+
 def fetch_rss_feed(feed_url: str) -> str | None:
     """Get RSS feed XML"""
     try:
@@ -39,7 +49,13 @@ def fetch_rss_feed(feed_url: str) -> str | None:
         content = read_capped(response, MAX_FEED_BYTES)
 
         rss_mime_types = {"application/xml", "application/rss+xml", "text/xml"}
-        check_file_mime(content, rss_mime_types)
+        try:
+            check_file_mime(content, rss_mime_types)
+        except ValueError:
+            # libmagic sniffs only the first 1KB and calls declaration-less XML
+            # (e.g. The Guardian) HTML, so accept anything that really parses as a feed
+            if not is_feed_xml(content):
+                raise
 
         # XML defaults to UTF-8 when the response declares no charset
         return content.decode(response.encoding or "utf-8", errors="replace")

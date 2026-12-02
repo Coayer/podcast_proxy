@@ -213,3 +213,15 @@ def test_proxy_feed_youtube_path_builds_channel_feed_url(client):
                 'https://www.youtube.com/feeds/videos.xml?channel_id=UC123abc'
             )
             mock_rewrite.assert_called_once_with('yt feed content')
+
+def test_is_feed_xml_accepts_declarationless_rss():
+    from app.feed.routes import is_feed_xml
+
+    assert is_feed_xml(b'<rss version="2.0"><channel><title>x</title></channel></rss>')
+
+
+def test_is_feed_xml_rejects_html():
+    from app.feed.routes import is_feed_xml
+
+    assert not is_feed_xml(b"<html><body>hi</body></html>")
+    assert not is_feed_xml(b"<!DOCTYPE html><html><br></html>")
