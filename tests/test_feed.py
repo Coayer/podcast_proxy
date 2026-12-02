@@ -213,3 +213,97 @@ def test_proxy_feed_youtube_path_builds_channel_feed_url(client):
                 'https://www.youtube.com/feeds/videos.xml?channel_id=UC123abc'
             )
             mock_rewrite.assert_called_once_with('yt feed content')
+
+
+def test_fetch_rss_feed_accepts_declarationless_rss_sniffed_as_html():
+    """A feed with no <?xml ?> declaration whose first 1KB looks like HTML to
+    libmagic (e.g. The Guardian's) is still returned, not rejected"""
+    import magic
+
+    feed = (
+        b'<rss version="2.0"><channel><title>Today in Focus</title>'
+        b'<description><![CDATA[<p>Hello <a href="https://x">link</a></p>]]></description>'
+        + b'<item><title>Ep</title><enclosure url="https://cdn.x/a.mp3"/></item>' * 20
+        + b'</channel></rss>'
+    )
+    # precondition: this is the case the MIME check alone would reject
+    assert magic.from_buffer(feed[:1024], mime=True) == 'text/html'
+
+    response = Mock(encoding=None)
+    response.raise_for_status.return_value = None
+    response.iter_content.return_value = iter([feed])
+
+    with patch('app.feed.routes.safe_get', return_value=response):
+        assert fetch_rss_feed('https://example.com/rss') == feed.decode()
+
+
+def _feed_response(body: bytes) -> Mock:
+    response = Mock(encoding=None)
+    response.raise_for_status.return_value = None
+    response.iter_content.return_value = iter([body])
+    return response
+
+
+@pytest.mark.parametrize('body', [
+    b'<?xml version="1.0" encoding="UTF-8"?>' + SAMPLE_RSS.encode(),  # ordinary feed
+    (resources / 'youtube_feed.xml').read_bytes(),  # Atom, as YouTube serves
+    b'\xef\xbb\xbf<?xml version="1.0"?><rss version="2.0"><channel/></rss>',  # BOM
+    b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"/>',  # RSS 1.0
+])
+def test_fetch_rss_feed_accepts_feeds(body):
+    with patch('app.feed.routes.safe_get', return_value=_feed_response(body)):
+        assert fetch_rss_feed('https://example.com/rss') is not None
+
+
+@pytest.mark.parametrize('body', [
+    b'',
+    b'<?xml version="1.0"?><error>Not Found</error>',  # XML, but not a feed
+    b'<!DOCTYPE html><html><head><title>x</title></head><body><br></body></html>',
+    b'{"error": "not found"}',
+    b'GIF89a\x01\x00\x01\x00',
+    b'<rss version="2.0"><channel><title>truncated',  # cut off mid-download
+])
+def test_fetch_rss_feed_rejects_non_feeds(body):
+    with patch('app.feed.routes.safe_get', return_value=_feed_response(body)):
+        assert fetch_rss_feed('https://example.com/rss') is None
+
+
+def test_proxy_feed_declarationless_feed_end_to_end(client):
+    """The whole route works for a Guardian-style feed, not just the fetch step"""
+    feed = (
+        b'<rss version="2.0"><channel><title>Today in Focus</title>'
+        b'<description><![CDATA[<p>Hello <a href="https://x">link</a></p>]]></description>'
+        b'<item><title>Ep</title><enclosure url="https://cdn.x/a.mp3"/></item>'
+        b'</channel></rss>'
+    )
+    with patch('app.feed.routes.safe_get', return_value=_feed_response(feed)):
+        response = client.get('/feed/www.theguardian.com/podcast.xml')
+
+    assert response.status_code == 200
+    root = etree.fromstring(response.data)
+    assert '/stream/' in root.find('channel/item/enclosure').get('url')
+
+
+def test_proxy_feed_does_not_expand_external_entities(client):
+    """A hostile feed must not be able to pull local files into the output"""
+    feed = (
+        b'<?xml version="1.0"?><!DOCTYPE rss [<!ENTITY x SYSTEM "file:///etc/passwd">]>'
+        b'<rss version="2.0"><channel><title>&x;</title></channel></rss>'
+    )
+    with patch('app.feed.routes.safe_get', return_value=_feed_response(feed)):
+        response = client.get('/feed/evil.example/rss')
+
+    assert b'root:' not in response.data
+
+
+def test_is_feed_xml_accepts_declarationless_rss():
+    from app.feed.routes import is_feed_xml
+
+    assert is_feed_xml(b'<rss version="2.0"><channel><title>x</title></channel></rss>')
+
+
+def test_is_feed_xml_rejects_html():
+    from app.feed.routes import is_feed_xml
+
+    assert not is_feed_xml(b"<html><body>hi</body></html>")
+    assert not is_feed_xml(b"<!DOCTYPE html><html><br></html>")
