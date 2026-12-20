@@ -4,8 +4,9 @@ import base64
 import logging
 from datetime import datetime
 import app
-from app.utils import read_capped, safe_get
-from flask import Response, url_for, request
+from app.utils import read_capped, safe_get, sign_stream_url
+from flask import Response, current_app, url_for, request
+from urllib.parse import urlparse
 from lxml import etree
 
 from app.feed import bp
@@ -22,6 +23,15 @@ XML_NAMESPACES: dict[str, str] = {
 def create_proxied_stream_url(original_url: str) -> str:
     """Create encoded URL to stream file at a given URL through the proxy server"""
     encoded_url = base64.urlsafe_b64encode(original_url.encode()).decode()
+    key = current_app.config["STREAM_SIGNING_KEY"]
+    if key:
+        return url_for(
+            "stream.proxy_signed_media",
+            signature=sign_stream_url(key, original_url),
+            encoded_url=encoded_url,
+            _external=True,
+            _scheme=request.scheme,
+        )
     return url_for(
         "stream.proxy_media",
         encoded_url=encoded_url,
@@ -218,6 +228,12 @@ def proxy_feed(feed_path: str) -> Response | tuple[str, int]:
         )
 
     original_feed_url = f"https://{feed_path}"
+
+    allowed_hosts = current_app.config["FEED_ALLOWED_HOSTS"]
+    feed_host = (urlparse(original_feed_url).hostname or "").lower()
+    if allowed_hosts and feed_host not in allowed_hosts:
+        logging.warning(f"[{request.user_agent}] Refused feed host: {feed_host}")
+        return "Feed host not allowed", 403
 
     logging.info(f"[{request.user_agent}] Creating feed: {original_feed_url}")
 

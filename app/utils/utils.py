@@ -1,8 +1,12 @@
+import base64
+import hashlib
+import hmac
 import magic
 import requests
 import validators
 import ipaddress
 import socket
+import urllib3.util.connection as urllib3_connection
 from collections.abc import Iterable, Mapping
 from typing import Any
 from urllib.parse import urljoin, urlparse
@@ -25,30 +29,128 @@ ALLOWED_RESPONSE_HEADERS = {
 }
 
 
+def is_public_address(address: str) -> bool:
+    """True only for globally routable unicast addresses.
+
+    is_global rather than a list of private ranges, so CGNAT (100.64.0.0/10,
+    where Tailscale lives), benchmarking and other special ranges are refused too.
+    IPv4-mapped IPv6 (::ffff:127.0.0.1) is judged as the IPv4 address it maps to.
+    """
+    ip = ipaddress.ip_address(address.split("%", 1)[0])  # drop any IPv6 zone
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return ip.is_global and not ip.is_multicast
+
+
+def resolve_public(host: str, port: int | None) -> list[tuple]:
+    """Resolve host to every address it has, refusing if any is not public.
+
+    Every record is checked, IPv6 included: a name with one public and one
+    internal address must not be allowed through on the strength of the first.
+    """
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (OSError, UnicodeError) as e:
+        raise ValueError(f"Could not resolve host: {host}") from e
+
+    addresses = {str(info[4][0]) for info in infos}
+    blocked = sorted(a for a in addresses if not is_public_address(a))
+    if blocked:
+        raise ValueError(f"Attempted to use bad host: {host} {', '.join(blocked)}")
+    return infos
+
+
 def check_hostname(url: str) -> None:
     """Checks if URL is safe to stream from"""
     if not validators.url(url):
         raise ValueError(f"URL could not be validated: {url}")
 
     parsed_url = urlparse(url)
-
-    def is_private_ip(host: str) -> bool:
-        ip = ipaddress.ip_address(host)
-        return ip.is_private or ip.is_loopback or ip.is_reserved or ip.is_link_local
+    if parsed_url.scheme not in ("http", "https"):
+        raise ValueError(f"Only http and https URLs are allowed: {url}")
 
     hostname = parsed_url.hostname
     if hostname is None:
         raise ValueError(f"URL has no hostname: {url}")
 
-    try:
-        ip = socket.gethostbyname(hostname)
-    except OSError as e:
-        # Unresolvable hosts (and IPv6 literals, which gethostbyname cannot handle)
-        # are refused rather than left to escape as a bare socket error
-        raise ValueError(f"Could not resolve host: {hostname}") from e
+    resolve_public(hostname, parsed_url.port)
 
-    if is_private_ip(ip):
-        raise ValueError(f"Attempted to use bad host: {hostname} {ip}")
+
+class BlockedAddressError(OSError):
+    """Raised at connect time for an address check_hostname would refuse.
+
+    An OSError so urllib3 reports it like any other failed connection.
+    """
+
+
+_unguarded_create_connection = urllib3_connection.create_connection
+_trusted_connect_hosts: frozenset[str] = frozenset()
+
+
+def guarded_create_connection(
+    address: tuple[str, int], *args: Any, **kwargs: Any
+) -> socket.socket:
+    """urllib3's create_connection, restricted to vetted public addresses.
+
+    check_hostname resolves a name, then urllib3 used to resolve it again to
+    connect. A DNS server answering a public IP the first time and an internal
+    one the second (DNS rebinding) got straight past the check. Here the name is
+    resolved once, every address is vetted, and the socket connects to those
+    exact addresses. TLS still verifies the original hostname, which urllib3
+    passes to the handshake separately.
+    """
+    host, port = address
+    host = host.strip("[]")
+    if host in _trusted_connect_hosts:
+        return _unguarded_create_connection(address, *args, **kwargs)
+
+    try:
+        infos = resolve_public(host, port)
+    except ValueError as e:
+        raise BlockedAddressError(str(e)) from e
+
+    last_error: OSError | None = None
+    for info in infos:
+        try:
+            # an IP literal: urllib3 connects to it without another lookup
+            return _unguarded_create_connection((str(info[4][0]), port), *args, **kwargs)
+        except OSError as e:
+            last_error = e
+    raise last_error or BlockedAddressError(f"No address to connect to: {host}")
+
+
+def install_connection_guard(trusted_hosts: Iterable[str] = ()) -> None:
+    """Route every urllib3 connection in this process through the guard.
+
+    Covers the shared requests session and yt-dlp (which uses requests when it
+    is installed). trusted_hosts is for a configured upstream proxy only.
+    """
+    global _trusted_connect_hosts
+    _trusted_connect_hosts = frozenset(h.lower() for h in trusted_hosts)
+    urllib3_connection.create_connection = guarded_create_connection
+
+
+def sign_stream_url(key: str, url: str) -> str:
+    """Short HMAC tying a /stream/ link to the exact URL it fetches"""
+    mac = hmac.new(key.encode(), b"stream:" + url.encode(), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac[:16]).rstrip(b"=").decode()
+
+
+def stream_signature_valid(key: str, url: str, signature: str) -> bool:
+    return hmac.compare_digest(sign_stream_url(key, url), signature)
+
+
+# Media types relayed as-is. Anything else (text/html, image/svg+xml, XML...)
+# could render in a browser as a page on our domain, so it is downgraded.
+SAFE_MEDIA_TYPE_PREFIXES = ("audio/", "video/")
+
+
+def safe_media_type(content_type: str | None) -> str:
+    """The upstream Content-Type if it is audio or video, else octet-stream"""
+    main_type = (content_type or "").split(";", 1)[0].strip().lower()
+    if content_type and main_type.startswith(SAFE_MEDIA_TYPE_PREFIXES):
+        return content_type
+    return "application/octet-stream"
 
 
 def safe_get(

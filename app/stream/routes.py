@@ -16,6 +16,8 @@ from app.utils import (
     filter_response_headers,
     check_file_mime,
     safe_get,
+    safe_media_type,
+    stream_signature_valid,
 )
 from app.stream import bp
 
@@ -154,25 +156,58 @@ def generic_stream(stream_url: str) -> Response | tuple[str, int]:
     else:
         body = upstream_response.iter_content(chunk_size=8192)
 
+    headers = filter_response_headers(upstream_response.headers)
+    # whatever the upstream claims, never relay a type a browser renders
+    content_type_key = next(
+        (h for h in headers if h.lower() == "content-type"), "Content-Type"
+    )
+    headers[content_type_key] = safe_media_type(headers.get(content_type_key))
+
     return Response(
         body,
         status=upstream_response.status_code,
-        headers=filter_response_headers(upstream_response.headers),
+        headers=headers,
     )
 
 
-@bp.route("/<path:encoded_url>")
-def proxy_media(encoded_url: str) -> Response | tuple[str, int]:
-    """Streams file located at given base64-encoded URL"""
+def serve_stream(stream_url: str) -> Response | tuple[str, int]:
+    logging.info(f"[{request.user_agent}] Streaming: {stream_url}")
+
+    if urlparse(stream_url).netloc == "www.youtube.com":
+        return youtube_stream(stream_url)
+
+    check_hostname(stream_url)
+    return generic_stream(stream_url)
+
+
+def decode_stream_url(encoded_url: str) -> str:
+    return base64.urlsafe_b64decode(encoded_url.encode()).decode()
+
+
+@bp.route("/<signature>/<encoded_url>")
+def proxy_signed_media(signature: str, encoded_url: str) -> Response | tuple[str, int]:
+    """Streams the base64-encoded URL if the signature matches it"""
     try:
-        stream_url = base64.urlsafe_b64decode(encoded_url.encode()).decode()
-        logging.info(f"[{request.user_agent}] Streaming: {stream_url}")
+        stream_url = decode_stream_url(encoded_url)
+        key = current_app.config["STREAM_SIGNING_KEY"]
+        if key and not stream_signature_valid(key, stream_url, signature):
+            logging.warning(f"[{request.user_agent}] Bad signature for: {stream_url}")
+            return "Invalid stream signature", 403
+        return serve_stream(stream_url)
+    except Exception as e:
+        logging.error(f"An unexpected error occurred: {e}")
+        return "An internal server error occurred", 500
 
-        if urlparse(stream_url).netloc == "www.youtube.com":
-            return youtube_stream(stream_url)
 
-        check_hostname(stream_url)
-        return generic_stream(stream_url)
+@bp.route("/<encoded_url>")
+def proxy_media(encoded_url: str) -> Response | tuple[str, int]:
+    """Streams file located at given base64-encoded URL, when signing is off"""
+    if current_app.config["STREAM_SIGNING_KEY"]:
+        # links from feeds generated before signing; refreshing the feed fixes them
+        logging.warning(f"[{request.user_agent}] Refused unsigned stream URL")
+        return "Stream URL is not signed", 403
+    try:
+        return serve_stream(decode_stream_url(encoded_url))
     except Exception as e:
         logging.error(f"An unexpected error occurred: {e}")
         return "An internal server error occurred", 500

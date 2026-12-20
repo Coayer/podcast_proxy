@@ -23,6 +23,10 @@ services:
 
 `EXTERNAL_PROXY`: (Optional) Proxies streams through an additional HTTP proxy. For example, using [qdm12/gluetun](https://github.com/qdm12/gluetun) with the `HTTPPROXY` variable enabled, the podcast proxy server can stream podcasts through the VPN with other containers still using the host network.
 
+`STREAM_SIGNING_KEY`: (Optional, strongly recommended for a public server) A long random secret, e.g. from `openssl rand -hex 32`. Generated feeds then carry stream URLs of the form `/stream/<signature>/<url>`, and `/stream/` refuses any URL whose signature does not match, so the server only streams episodes its own feeds handed out instead of any URL it is given. Unsigned stream URLs are refused while it is set; podcast apps pick up signed ones at their next feed refresh. Changing the key does the same to every existing link.
+
+`FEED_ALLOWED_HOSTS`: (Optional) Comma-separated hosts `/feed/` may fetch from, e.g. `feeds.megaphone.fm,feeds.simplecast.com`. Feeds from other hosts get a 403. Add `www.youtube.com` to keep YouTube channel feeds working. Empty allows any host.
+
 `ENABLE_STREAMING_SAFETY_CHECK`: (Optional, defaults to `false`) When set to `true`, upstream responses will be checked against valid audio MIME file types. Reduces ability to stream arbitrary files (but making server publicly accessible is at your own risk).
 
 `TRUSTED_PROXY_COUNT`: (Optional, defaults to `0`) Set to the number of reverse proxy hops in front of the app (usually `1`) so it trusts their `X-Forwarded-*` headers and generates `https://` URLs correctly. Only set this if the server isn't directly reachable by clients, otherwise they could spoof these headers.

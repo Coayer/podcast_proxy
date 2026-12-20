@@ -2,7 +2,8 @@ import logging
 import os
 import requests
 from http import cookiejar
-from flask import Flask
+from urllib.parse import urlparse
+from flask import Flask, Response, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 EXTERNAL_PROXY: str | None = os.getenv("EXTERNAL_PROXY")
@@ -10,6 +11,18 @@ ENABLE_STREAMING_SAFETY_CHECK: bool = (
     os.getenv("ENABLE_STREAMING_SAFETY_CHECK", "false").lower() == "true"
 )
 TRUSTED_PROXY_COUNT: int = int(os.getenv("TRUSTED_PROXY_COUNT", "0"))
+
+# Responses that relay upstream content get no script, plugin or same-origin
+# rights, so a crafted feed or "episode" cannot run as podcasts.<your domain>
+UNTRUSTED_CONTENT_CSP = "default-src 'none'; sandbox"
+
+
+def parse_host_list(value: str | None) -> frozenset[str]:
+    """Split a comma-separated host list, ignoring blanks and case"""
+    return frozenset(
+        host.strip().lower() for host in (value or "").split(",") if host.strip()
+    )
+
 
 class BlockAllCookies(cookiejar.DefaultCookiePolicy):
     """Refuse to store or send cookies.
@@ -33,6 +46,27 @@ session.cookies.set_policy(BlockAllCookies())
 def create_app() -> Flask:
     app = Flask(__name__)
 
+    # Stream URLs in generated feeds carry an HMAC of their target, so /stream/
+    # only fetches what one of our feeds handed out instead of any URL at all
+    app.config["STREAM_SIGNING_KEY"] = os.getenv("STREAM_SIGNING_KEY") or None
+    # Upstream feed hosts /feed/ may fetch; empty allows any host
+    app.config["FEED_ALLOWED_HOSTS"] = parse_host_list(os.getenv("FEED_ALLOWED_HOSTS"))
+
+    from app.utils import install_connection_guard
+
+    # The external proxy is usually a private address (a VPN container), and
+    # is the one internal host outgoing connections may reach
+    proxy_host = urlparse(EXTERNAL_PROXY).hostname if EXTERNAL_PROXY else None
+    install_connection_guard(trusted_hosts={proxy_host} if proxy_host else set())
+
+    @app.after_request
+    def add_security_headers(response: Response) -> Response:
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        # the web UI needs its own scripts; everything else relays upstream bytes
+        if request.blueprint != "main":
+            response.headers["Content-Security-Policy"] = UNTRUSTED_CONTENT_CSP
+        return response
+
     logging.basicConfig(
         level=logging.INFO, format="[%(asctime)s] [%(levelname)s] %(message)s"
     )
@@ -51,6 +85,14 @@ def create_app() -> Flask:
             x_proto=TRUSTED_PROXY_COUNT,
             x_host=TRUSTED_PROXY_COUNT,
         )
+
+    if not app.config["STREAM_SIGNING_KEY"]:
+        logging.warning(
+            "STREAM_SIGNING_KEY is not set: /stream/ will fetch any URL it is given"
+        )
+    logging.info(
+        f"Feed hosts allowed: {sorted(app.config['FEED_ALLOWED_HOSTS']) or 'any'}"
+    )
 
     from app.main import bp as main_bp
 
