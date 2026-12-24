@@ -23,7 +23,7 @@ def test_proxy_feed_success(client):
 
             assert response.status_code == 200
             assert response.data == b'<?xml version="1.0" encoding="UTF-8"?>\n<xml>rewritten feed</xml>'
-            mock_fetch.assert_called_once_with('https://example.com/rss')
+            mock_fetch.assert_called_once_with('https://example.com/rss', frozenset())
             mock_rewrite.assert_called_once_with('some feed content', 'https://localhost/feed/example.com/rss')
 
 def test_proxy_feed_fetch_failure(client):
@@ -210,7 +210,7 @@ def test_proxy_feed_youtube_path_builds_channel_feed_url(client):
 
             assert response.status_code == 200
             mock_fetch.assert_called_once_with(
-                'https://www.youtube.com/feeds/videos.xml?channel_id=UC123abc'
+                'https://www.youtube.com/feeds/videos.xml?channel_id=UC123abc', frozenset()
             )
             mock_rewrite.assert_called_once_with('yt feed content')
 

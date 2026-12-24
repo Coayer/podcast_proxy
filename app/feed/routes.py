@@ -2,10 +2,12 @@ import hashlib
 import requests
 import base64
 import logging
+from collections.abc import Collection
 from datetime import datetime
 import app
-from app.utils import read_capped, safe_get
-from flask import Response, url_for, request
+from app.utils import read_capped, safe_get, sign_stream_url
+from flask import Response, current_app, url_for, request
+from urllib.parse import urlparse
 from lxml import etree
 
 from app.feed import bp
@@ -22,6 +24,15 @@ XML_NAMESPACES: dict[str, str] = {
 def create_proxied_stream_url(original_url: str) -> str:
     """Create encoded URL to stream file at a given URL through the proxy server"""
     encoded_url = base64.urlsafe_b64encode(original_url.encode()).decode()
+    key = current_app.config["STREAM_SIGNING_KEY"]
+    if key:
+        return url_for(
+            "stream.proxy_signed_media",
+            signature=sign_stream_url(key, original_url),
+            encoded_url=encoded_url,
+            _external=True,
+            _scheme=request.scheme,
+        )
     return url_for(
         "stream.proxy_media",
         encoded_url=encoded_url,
@@ -40,10 +51,12 @@ def is_feed_xml(content: bytes) -> bool:
     return etree.QName(root).localname in {"rss", "feed", "RDF"}
 
 
-def fetch_rss_feed(feed_url: str) -> str | None:
-    """Get RSS feed XML"""
+def fetch_rss_feed(feed_url: str, allowed_hosts: Collection[str] = ()) -> str | None:
+    """Get RSS feed XML, following redirects only to allowed_hosts if any are given"""
     try:
-        response = safe_get(app.session, feed_url, stream=True)
+        response = safe_get(
+            app.session, feed_url, allowed_hosts=allowed_hosts, stream=True
+        )
         response.raise_for_status()
 
         content = read_capped(response, MAX_FEED_BYTES)
@@ -219,9 +232,15 @@ def proxy_feed(feed_path: str) -> Response | tuple[str, int]:
 
     original_feed_url = f"https://{feed_path}"
 
+    allowed_hosts = current_app.config["FEED_ALLOWED_HOSTS"]
+    feed_host = (urlparse(original_feed_url).hostname or "").lower()
+    if allowed_hosts and feed_host not in allowed_hosts:
+        logging.warning(f"[{request.user_agent}] Refused feed host: {feed_host}")
+        return "Feed host not allowed", 403
+
     logging.info(f"[{request.user_agent}] Creating feed: {original_feed_url}")
 
-    feed_content = fetch_rss_feed(original_feed_url)
+    feed_content = fetch_rss_feed(original_feed_url, allowed_hosts)
     if not feed_content:
         return "Failed to fetch feed", 500
 

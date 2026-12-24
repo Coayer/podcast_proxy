@@ -16,14 +16,16 @@ from app.utils import (
 def stub_dns(monkeypatch):
     """Resolve any non-literal hostname to a public IP, so redirect tests stay offline"""
 
-    def fake_gethostbyname(host):
-        try:
-            ipaddress.ip_address(host)
-            return host  # already a literal, judge it as-is
-        except ValueError:
-            return "93.184.216.34"
+    real_getaddrinfo = socket.getaddrinfo
 
-    monkeypatch.setattr(socket, "gethostbyname", fake_gethostbyname)
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            return real_getaddrinfo(host, port, *args, **kwargs)  # literal, judge it as-is
+        except ValueError:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
 
 
 def redirect_to(location):
