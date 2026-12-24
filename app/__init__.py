@@ -3,6 +3,7 @@ import os
 import requests
 from http import cookiejar
 from urllib.parse import urlparse
+from urllib.request import getproxies
 from flask import Flask, Response, request
 from werkzeug.middleware.proxy_fix import ProxyFix
 
@@ -22,6 +23,26 @@ def parse_host_list(value: str | None) -> frozenset[str]:
     return frozenset(
         host.strip().lower() for host in (value or "").split(",") if host.strip()
     )
+
+
+def configured_proxy_hosts() -> set[str]:
+    """Hosts of the proxies this process is configured to connect through.
+
+    EXTERNAL_PROXY carries streams; feeds and yt-dlp use the standard HTTP_PROXY,
+    HTTPS_PROXY and ALL_PROXY variables. Only those keys are read: getproxies()
+    also returns NO_PROXY, which lists internal hosts that must stay blocked.
+    """
+    environment = getproxies()
+    proxies = [EXTERNAL_PROXY, *(environment.get(k) for k in ("http", "https", "all"))]
+    hosts = set()
+    for proxy in proxies:
+        if not proxy:
+            continue
+        # requests accepts a bare host:port, which urlparse finds no hostname in
+        host = urlparse(proxy if "://" in proxy else f"http://{proxy}").hostname
+        if host:
+            hosts.add(host)
+    return hosts
 
 
 class BlockAllCookies(cookiejar.DefaultCookiePolicy):
@@ -54,10 +75,9 @@ def create_app() -> Flask:
 
     from app.utils import install_connection_guard
 
-    # The external proxy is usually a private address (a VPN container), and
-    # is the one internal host outgoing connections may reach
-    proxy_host = urlparse(EXTERNAL_PROXY).hostname if EXTERNAL_PROXY else None
-    install_connection_guard(trusted_hosts={proxy_host} if proxy_host else set())
+    # A configured proxy is usually a private address (a VPN container), and
+    # is the only internal host outgoing connections may reach
+    install_connection_guard(trusted_hosts=configured_proxy_hosts())
 
     @app.after_request
     def add_security_headers(response: Response) -> Response:
@@ -89,6 +109,11 @@ def create_app() -> Flask:
     if not app.config["STREAM_SIGNING_KEY"]:
         logging.warning(
             "STREAM_SIGNING_KEY is not set: /stream/ will fetch any URL it is given"
+        )
+    elif not app.config["FEED_ALLOWED_HOSTS"]:
+        logging.warning(
+            "FEED_ALLOWED_HOSTS is not set: /feed/ will sign the stream URLs of any "
+            "feed it is given, so STREAM_SIGNING_KEY alone does not stop open relaying"
         )
     logging.info(
         f"Feed hosts allowed: {sorted(app.config['FEED_ALLOWED_HOSTS']) or 'any'}"

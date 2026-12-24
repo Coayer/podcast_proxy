@@ -2,6 +2,7 @@ import hashlib
 import requests
 import base64
 import logging
+from collections.abc import Collection
 from datetime import datetime
 import app
 from app.utils import read_capped, safe_get, sign_stream_url
@@ -50,10 +51,12 @@ def is_feed_xml(content: bytes) -> bool:
     return etree.QName(root).localname in {"rss", "feed", "RDF"}
 
 
-def fetch_rss_feed(feed_url: str) -> str | None:
-    """Get RSS feed XML"""
+def fetch_rss_feed(feed_url: str, allowed_hosts: Collection[str] = ()) -> str | None:
+    """Get RSS feed XML, following redirects only to allowed_hosts if any are given"""
     try:
-        response = safe_get(app.session, feed_url, stream=True)
+        response = safe_get(
+            app.session, feed_url, allowed_hosts=allowed_hosts, stream=True
+        )
         response.raise_for_status()
 
         content = read_capped(response, MAX_FEED_BYTES)
@@ -237,7 +240,7 @@ def proxy_feed(feed_path: str) -> Response | tuple[str, int]:
 
     logging.info(f"[{request.user_agent}] Creating feed: {original_feed_url}")
 
-    feed_content = fetch_rss_feed(original_feed_url)
+    feed_content = fetch_rss_feed(original_feed_url, allowed_hosts)
     if not feed_content:
         return "Failed to fetch feed", 500
 
